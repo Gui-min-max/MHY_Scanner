@@ -5,9 +5,6 @@
 
 #include <QFuture>
 #include <QtConcurrent/QtConcurrent>
-#include <QThreadPool>
-#include <ReadBarcode.h>
-#include <BarcodeFormat.h>
 #include <opencv2/opencv.hpp>
 
 #include "ScreenScan.h"
@@ -44,154 +41,154 @@ void QRCodeForScreen::setLoginInfo(const std::string& uid, const std::string& to
     this->m_name = name;
 }
 
-void QRCodeForScreen::LoginOfficial()
+void QRCodeForScreen::handleDecodedQR(const std::string& qrcodeText)
 {
-    QThreadPool threadPool;
-    threadPool.setMaxThreadCount(threadNumber);
-    std::mutex mtx;
-    ScreenShotDXGI screenshotdxgi;
-    int w{ 0 };
-    int h{ 0 };
-    screenshotdxgi.InitDevice();
-    screenshotdxgi.InitDupl(0, w, h);
-    long mBufferSize = w * h * 4;
-    uint8_t* mBuffer = new UCHAR[mBufferSize];
-    while (m_stop.load())
+    if (qrcodeText.size() < 85)
     {
-        screenshotdxgi.getFrame(100);
-        screenshotdxgi.copyFrameToBuffer(&mBuffer, mBufferSize);
-        cv::Mat img = cv::Mat(h, w, CV_8UC4, mBuffer).clone();
-#ifndef SHOW
-        cv::imshow("Video_Stream", img);
-        cv::waitKey(1);
-#endif
-        threadPool.tryStart([&, img = std::move(img)]() {
-            auto result = ZXing::ReadBarcode({ img.data, img.cols, img.rows, ZXing::ImageFormat::BGRA, static_cast<int>(img.step) },
-                                             ZXing::ReaderOptions()
-                                                 .setFormats(ZXing::BarcodeFormat::QRCode)
-                                                 .setBinarizer(ZXing::Binarizer::FixedThreshold));
-            const std::string& qrcodeText = result.text();
-            if (qrcodeText.size() < 85)
-            {
-                return;
-            }
-            std::string_view view(qrcodeText.c_str() + 79, 3);
-            if (!setGameType.contains(view))
-            {
-                return;
-            }
-            setGameType[view]();
-            const std::string_view ticket(qrcodeText.data() + qrcodeText.size() - 24, 24);
-            if (lastTicket == ticket)
-            {
-                return;
-            }
-            if (mtx.try_lock())
-            {
-                if (!m_stop.load())
-                {
-                    mtx.unlock();
-                    return;
-                }
-                std::string pUrl = PandaScanQRCode(scanUrl.data(), ticket, gameType);
-                if (!pUrl.empty())
-                {
-                    passportUrl = pUrl;
-                    lastTicket = ticket;
-                    nlohmann::json config = nlohmann::json::parse(m_config->getConfig());
-                    if (config["auto_login"])
-                    {
-                        continueLastLogin();
-                    }
-                    else
-                    {
-                        emit loginConfirm(gameType, true);
-                    }
-                }
-                else
-                {
-                    emit loginResults(ScanRet::FAILURE_1);
-                }
-                stop();
-                mtx.unlock();
-            }
-        });
-        screenshotdxgi.doneWithFrame();
+        return;
     }
-    delete[] mBuffer;
+
+    const std::string_view view(qrcodeText.c_str() + 79, 3);
+    const std::string ticket(qrcodeText.data() + qrcodeText.size() - 24, 24);
+
+    if (servertype == ServerType::Official)
+    {
+        if (!setGameType.contains(view))
+        {
+            return;
+        }
+        std::unique_lock<std::mutex> lock(mtx, std::try_to_lock);
+        if (!lock.owns_lock() || !m_stop.load())
+        {
+            return;
+        }
+        if (lastTicket == ticket)
+        {
+            return;
+        }
+        setGameType[view]();
+        std::string pUrl = PandaScanQRCode(scanUrl.data(), ticket, gameType);
+        if (!pUrl.empty())
+        {
+            passportUrl = pUrl;
+            lastTicket = ticket;
+            if (autoLogin.load(std::memory_order_relaxed))
+            {
+                continueLastLogin();
+            }
+            else
+            {
+                emit loginConfirm(gameType, true);
+            }
+        }
+        else
+        {
+            emit loginResults(ScanRet::FAILURE_1);
+        }
+        stop();
+    }
+    else if (servertype == ServerType::BH3_BiliBili)
+    {
+        if (view != "8F3")
+        {
+            return;
+        }
+        std::unique_lock<std::mutex> lock(mtx, std::try_to_lock);
+        if (!lock.owns_lock() || !m_stop.load())
+        {
+            return;
+        }
+        if (lastTicket == ticket)
+        {
+            return;
+        }
+        if (ret = scanCheck(ticket); ret == ScanRet::SUCCESS)
+        {
+            lastTicket = ticket;
+            if (autoLogin.load(std::memory_order_relaxed))
+            {
+                continueLastLogin();
+            }
+            else
+            {
+                emit loginConfirm(GameType::Honkai3_BiliBili, true);
+            }
+        }
+        else
+        {
+            emit loginResults(ScanRet::FAILURE_1);
+        }
+        stop();
+    }
 }
 
-void QRCodeForScreen::LoginBH3BiliBili()
+void QRCodeForScreen::scanLoop()
 {
-    QThreadPool threadPool;
     threadPool.setMaxThreadCount(threadNumber);
-    std::mutex mtx;
     ScreenShotDXGI screenshotdxgi;
     int w{ 0 };
     int h{ 0 };
-    screenshotdxgi.InitDevice();
+    if (!screenshotdxgi.InitDevice())
+    {
+        emit loginResults(ScanRet::FAILURE_1);
+        return;
+    }
     screenshotdxgi.InitDupl(0, w, h);
-    long mBufferSize = w * h * 4;
-    uint8_t* mBuffer = new UCHAR[mBufferSize];
+
+    uint64_t frameIndex = 0;
+    auto lastWarmup = std::chrono::steady_clock::now();
+
     while (m_stop.load())
     {
-        screenshotdxgi.getFrame(100);
-        screenshotdxgi.copyFrameToBuffer(&mBuffer, mBufferSize);
-        cv::Mat img = cv::Mat(h, w, CV_8UC4, mBuffer).clone();
+        const auto now = std::chrono::steady_clock::now();
+        if (now - lastWarmup >= std::chrono::seconds(25))
+        {
+            lastWarmup = now;
+            const ServerType warmTarget = servertype;
+            QThreadPool::globalInstance()->start([warmTarget]() {
+                WarmupMhyConnections(warmTarget);
+            });
+        }
+
+        const int frameStatus = screenshotdxgi.getFrame(100);
+        if (frameStatus == 2)
+        {
+            continue;
+        }
+        if (frameStatus == 1)
+        {
+            screenshotdxgi.ResetDupl();
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            screenshotdxgi.InitDupl(0, w, h);
+            continue;
+        }
+
+        cv::Rect dirtyRect;
+        const bool hasDirty = screenshotdxgi.getDirtyBoundingRect(dirtyRect);
+
+        cv::Mat gray;
+        const bool copied = screenshotdxgi.copyFrameToGrayMat(gray);
+        screenshotdxgi.doneWithFrame();
+        if (!copied || gray.empty())
+        {
+            continue;
+        }
 #ifndef SHOW
-        cv::imshow("Video_Stream", img);
+        cv::imshow("Video_Stream", gray);
         cv::waitKey(1);
 #endif
-        threadPool.tryStart([&, img = std::move(img)]() {
-            auto result = ZXing::ReadBarcode({ img.data, img.cols, img.rows, ZXing::ImageFormat::BGRA, static_cast<int>(img.step) },
-                                             ZXing::ReaderOptions()
-                                                 .setFormats(ZXing::BarcodeFormat::QRCode)
-                                                 .setBinarizer(ZXing::Binarizer::FixedThreshold));
-            const std::string& qrcodeText = result.text();
-            if (qrcodeText.size() < 85)
+        const uint64_t curFrame = frameIndex++;
+        threadPool.tryStart([this, gray = std::move(gray), curFrame, hasDirty, dirtyRect]() {
+            const cv::Rect* priorityPtr = (hasDirty && curFrame > 0) ? &dirtyRect : nullptr;
+            const std::string qrcodeText = FastDecodeGrayQR(gray, curFrame, priorityPtr);
+            if (!qrcodeText.empty())
             {
-                return;
-            }
-            if (std::string_view view(qrcodeText.c_str() + 79, 3); view != "8F3")
-            {
-                return;
-            }
-            const std::string& ticket = qrcodeText.substr(qrcodeText.length() - 24);
-            if (lastTicket == ticket)
-            {
-                return;
-            }
-            if (mtx.try_lock())
-            {
-                if (!m_stop.load())
-                {
-                    mtx.unlock();
-                    return;
-                }
-                if (ret = scanCheck(ticket); ret == ScanRet::SUCCESS)
-                {
-                    lastTicket = ticket;
-                    nlohmann::json config = nlohmann::json::parse(m_config->getConfig());
-                    if (config["auto_login"])
-                    {
-                        continueLastLogin();
-                    }
-                    else
-                    {
-                        emit loginConfirm(GameType::Honkai3_BiliBili, true);
-                    }
-                }
-                else
-                {
-                    emit loginResults(ScanRet::FAILURE_1);
-                }
-                stop();
-                mtx.unlock();
+                handleDecodedQR(qrcodeText);
             }
         });
-        screenshotdxgi.doneWithFrame();
     }
-    delete[] mBuffer;
+
+    threadPool.waitForDone();
 }
 
 void QRCodeForScreen::continueLastLogin()
@@ -218,7 +215,18 @@ void QRCodeForScreen::continueLastLogin()
     break;
     case BH3_BiliBili:
     {
-        ret = scanConfirm(lastTicket, uid, stoken, m_name);
+        if (bh3Combo.valid)
+        {
+            ret = scanConfirmWithCombo(lastTicket, bh3Combo.open_id, bh3Combo.combo_token, bh3Combo.combo_id, m_name);
+            if (ret == ScanRet::FAILURE_2)
+            {
+                ret = scanConfirm(lastTicket, uid, stoken, m_name);
+            }
+        }
+        else
+        {
+            ret = scanConfirm(lastTicket, uid, stoken, m_name);
+        }
         Q_EMIT loginResults(ret);
     }
     break;
@@ -229,21 +237,21 @@ void QRCodeForScreen::continueLastLogin()
 
 void QRCodeForScreen::run()
 {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     ret = ScanRet::UNKNOW;
     m_stop.store(true);
+
+    const ServerType warmTarget = servertype;
+    QThreadPool::globalInstance()->start([warmTarget]() {
+        WarmupMhyConnections(warmTarget);
+    });
+
 #ifndef SHOW
     cv::namedWindow("Video_Stream", cv::WINDOW_AUTOSIZE);
 #endif
-    switch (servertype)
+    if (servertype == ServerType::Official || servertype == ServerType::BH3_BiliBili)
     {
-    case ServerType::Official:
-        LoginOfficial();
-        break;
-    case ServerType::BH3_BiliBili:
-        LoginBH3BiliBili();
-        break;
-    default:
-        break;
+        scanLoop();
     }
 #ifndef SHOW
     cv::destroyWindow("Video_Stream");

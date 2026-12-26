@@ -1,9 +1,13 @@
 ﻿#pragma once
 
+#include <atomic>
+#include <cstdint>
 #include <functional>
+#include <mutex>
 
 #include <QMutex>
 #include <QThread>
+#include <QThreadPool>
 
 #include "ApiDefs.hpp"
 #include "ConfigDate.h"
@@ -32,9 +36,11 @@ signals:
     void loginConfirm(const GameType gameType, bool b);
 
 private:
+    std::mutex mtx;
+    QThreadPool threadPool;
     ConfigDate* m_config;
-    void LoginOfficial();
-    void LoginBH3BiliBili();
+    void scanLoop();
+    void handleDecodedQR(const std::string& qrcodeText);
     std::atomic<bool> m_stop;
     std::string m_name;
     GameType m_gametype{ GameType::UNKNOW };

@@ -47,6 +47,7 @@ int main(int argc, char* argv[])
 {
     UINT utf8 = 65001;
     SetConsoleOutputCP(utf8);
+    SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
     SetUnhandledExceptionFilter(ExceptionFilter);
     cv::utils::logging::setLogLevel(cv::utils::logging::LOG_LEVEL_ERROR);
     QApplication a(argc, argv);

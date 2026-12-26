@@ -217,6 +217,7 @@ void WindowMain::pBtstartScreen(bool clicked)
                 emit AccountError();
                 return;
             }
+            t1.clearBH3ComboCache();
             t1.setServerType(ServerType::Official);
             t1.setLoginInfo1(uid, mid, stoken);
         }
@@ -233,7 +234,17 @@ void WindowMain::pBtstartScreen(bool clicked)
             }
             t1.setServerType(ServerType::BH3_BiliBili);
             t1.setLoginInfo(uid, stoken, result.uname);
+            auto [code, open_id, combo_token, combo_id] = GetBH3ExternalLoginInfo(uid, stoken);
+            if (code == 0)
+            {
+                t1.setBH3ComboCache(open_id, combo_token, combo_id);
+            }
+            else
+            {
+                t1.clearBH3ComboCache();
+            }
         }
+        t1.setAutoLogin(userinfo.value("auto_login", false));
         t1.start();
         emit StartScanScreen();
     });
@@ -279,6 +290,7 @@ void WindowMain::pBtStream(bool clicked)
                 emit AccountError();
                 return;
             }
+            t2.clearBH3ComboCache();
             t2.setServerType(ServerType::Official);
             t2.setLoginInfo1(uid, mid, stoken);
         }
@@ -295,7 +307,17 @@ void WindowMain::pBtStream(bool clicked)
             }
             t2.setServerType(ServerType::BH3_BiliBili);
             t2.setLoginInfo(uid, stoken, result.uname);
+            auto [code, open_id, combo_token, combo_id] = GetBH3ExternalLoginInfo(uid, stoken);
+            if (code == 0)
+            {
+                t2.setBH3ComboCache(open_id, combo_token, combo_id);
+            }
+            else
+            {
+                t2.clearBH3ComboCache();
+            }
         }
+        t2.setAutoLogin(userinfo.value("auto_login", false));
         t2.start();
         emit StartScanLive();
     });
@@ -437,14 +459,10 @@ void WindowMain::checkBoxAutoExit(bool clicked)
 void WindowMain::checkBoxAutoLogin(bool clicked)
 {
     int state = ui.checkBoxAutoLogin->checkState();
-    if (state == Qt::Checked)
-    {
-        userinfo["auto_login"] = true;
-    }
-    else if (state == Qt::Unchecked)
-    {
-        userinfo["auto_login"] = false;
-    }
+    const bool enabled = (state == Qt::Checked);
+    userinfo["auto_login"] = enabled;
+    t1.setAutoLogin(enabled);
+    t2.setAutoLogin(enabled);
     m_config->updateConfig(userinfo.dump());
 }
 
@@ -693,7 +711,13 @@ void WindowMain::copyEntireRow(int row)
 
 void OnlineUpdate::run()
 {
-    auto str = getOAString();
+    try
+    {
+        static_cast<void>(getOAString());
+    }
+    catch (...)
+    {
+    }
 }
 
 OnlineUpdate::~OnlineUpdate()

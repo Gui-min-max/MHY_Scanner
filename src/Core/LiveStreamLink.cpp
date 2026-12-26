@@ -1,13 +1,106 @@
 ﻿#include "LiveStreamLink.h"
 
+#include <algorithm>
+#include <chrono>
 #include <format>
 #include <fstream>
-#include <regex>
+#include <future>
+#include <limits>
 #include <random>
-#include <chrono>
+#include <regex>
+#include <string_view>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 #include <cpr/cpr.h>
+#include <curl/curl.h>
+
+namespace
+{
+std::string SelectFastestStreamUrl(const std::vector<std::string>& candidates, const cpr::Header& headers = {})
+{
+    if (candidates.empty())
+    {
+        return "";
+    }
+    if (candidates.size() == 1)
+    {
+        return candidates[0];
+    }
+
+    const size_t probeCount = (std::min)<size_t>(candidates.size(), 4);
+    struct ProbeResult
+    {
+        bool ok{ false };
+        int64_t ttfbUs{ (std::numeric_limits<int64_t>::max)() };
+        size_t index{ 0 };
+    };
+
+    std::vector<std::future<ProbeResult>> futures;
+    futures.reserve(probeCount);
+
+    for (size_t i = 0; i < probeCount; ++i)
+    {
+        const std::string& url = candidates[i];
+        futures.push_back(std::async(std::launch::async, [url, headers, i]() -> ProbeResult {
+            ProbeResult result{};
+            result.index = i;
+
+            cpr::Session session;
+            if (auto holder = session.GetCurlHolder(); holder && holder->handle)
+            {
+                curl_easy_setopt(holder->handle, CURLOPT_TCP_NODELAY, 1L);
+                curl_easy_setopt(holder->handle, CURLOPT_NOSIGNAL, 1L);
+            }
+
+            session.SetUrl(cpr::Url{ url });
+            if (!headers.empty())
+            {
+                session.SetHeader(headers);
+            }
+            session.SetConnectTimeout(cpr::ConnectTimeout{ 1200 });
+            session.SetTimeout(cpr::Timeout{ 1500 });
+
+            bool gotFirstByte = false;
+            session.SetOption(cpr::WriteCallback(
+                [&gotFirstByte](std::string_view data, intptr_t) -> bool {
+                    if (!data.empty())
+                    {
+                        gotFirstByte = true;
+                        return false;
+                    }
+                    return true;
+                }));
+
+            const auto start = std::chrono::steady_clock::now();
+            const auto res = session.Get();
+            const auto elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                                       std::chrono::steady_clock::now() - start)
+                                       .count();
+
+            if (gotFirstByte || (res.status_code >= 200 && res.status_code < 400))
+            {
+                result.ok = true;
+                result.ttfbUs = elapsedUs;
+            }
+            return result;
+        }));
+    }
+
+    size_t bestIndex = 0;
+    int64_t bestUs = (std::numeric_limits<int64_t>::max)();
+    for (auto& fut : futures)
+    {
+        const ProbeResult res = fut.get();
+        if (res.ok && res.ttfbUs < bestUs)
+        {
+            bestUs = res.ttfbUs;
+            bestIndex = res.index;
+        }
+    }
+    return candidates[bestIndex];
+}
+}
 
 LiveBili::LiveBili(const std::string& roomID) :
     roomID(roomID)
@@ -118,18 +211,79 @@ std::string LiveBili::GetStreamUrl(const cpr::Parameters param)
         {
             return "";
         }
-        const auto& data = playInfo["data"];
-        const auto& playurl_info = data["playurl_info"];
-        const auto& playurl = playurl_info["playurl"];
-        const auto& stream = playurl["stream"][0];
-        const auto& format = stream["format"][0];
-        const auto& codec = format["codec"][0];
+        const auto& streams = playInfo["data"]["playurl_info"]["playurl"]["stream"];
+        if (!streams.is_array() || streams.empty())
+        {
+            return "";
+        }
 
-        std::string base_url = codec["base_url"].get<std::string>();
-        std::string extra = codec["url_info"][0]["extra"].get<std::string>();
-        std::string host = codec["url_info"][0]["host"].get<std::string>();
+        const nlohmann::json* selectedCodec = nullptr;
+        int bestPriority = -1;
 
-        return host + base_url + extra;
+        for (const auto& stream : streams)
+        {
+            const std::string protocolName = stream.value("protocol_name", "");
+            if (!stream.contains("format") || !stream["format"].is_array())
+            {
+                continue;
+            }
+            for (const auto& format : stream["format"])
+            {
+                const std::string formatName = format.value("format_name", "");
+                if (!format.contains("codec") || !format["codec"].is_array())
+                {
+                    continue;
+                }
+                for (const auto& codec : format["codec"])
+                {
+                    if (!codec.contains("base_url") || !codec.contains("url_info") || !codec["url_info"].is_array() || codec["url_info"].empty())
+                    {
+                        continue;
+                    }
+                    const std::string codecName = codec.value("codec_name", "");
+                    int priority = 0;
+                    if (protocolName == "http_stream" && formatName == "flv" && codecName == "avc")
+                    {
+                        priority = 4;
+                    }
+                    else if (protocolName == "http_stream" && formatName == "flv")
+                    {
+                        priority = 3;
+                    }
+                    else if (formatName == "flv")
+                    {
+                        priority = 2;
+                    }
+                    else
+                    {
+                        priority = 1;
+                    }
+                    if (priority > bestPriority)
+                    {
+                        bestPriority = priority;
+                        selectedCodec = &codec;
+                    }
+                }
+            }
+        }
+
+        if (selectedCodec == nullptr)
+        {
+            selectedCodec = &streams[0]["format"][0]["codec"][0];
+        }
+
+        const std::string base_url = (*selectedCodec)["base_url"].get<std::string>();
+        std::vector<std::string> candidates;
+        for (const auto& urlInfo : (*selectedCodec)["url_info"])
+        {
+            const std::string host = urlInfo.value("host", "");
+            const std::string extra = urlInfo.value("extra", "");
+            if (!host.empty())
+            {
+                candidates.push_back(host + base_url + extra);
+            }
+        }
+        return SelectFastestStreamUrl(candidates);
     }
     catch (const nlohmann::json::exception& e)
     {
@@ -204,6 +358,46 @@ std::string LiveDouyin::GetStreamLinkFromResponse(const nlohmann::json& data)
     try
     {
         const auto& stream_url = data["stream_url"];
+        std::vector<std::string> candidates;
+        auto collectOriginFlv = [&](const std::string& stream_data_str) {
+            auto streamData = nlohmann::json::parse(stream_data_str, nullptr, false);
+            if (streamData.is_discarded() || !streamData.contains("data") || !streamData["data"].contains("origin"))
+            {
+                return;
+            }
+            const auto& origin = streamData["data"]["origin"];
+            if (origin.contains("main") && origin["main"].contains("flv"))
+            {
+                const std::string mainFlv = origin["main"]["flv"].get<std::string>();
+                if (!mainFlv.empty() && std::find(candidates.begin(), candidates.end(), mainFlv) == candidates.end())
+                {
+                    candidates.push_back(mainFlv);
+                }
+            }
+            if (origin.contains("backup") && origin["backup"].contains("flv"))
+            {
+                const std::string backupFlv = origin["backup"]["flv"].get<std::string>();
+                if (!backupFlv.empty() && std::find(candidates.begin(), candidates.end(), backupFlv) == candidates.end())
+                {
+                    candidates.push_back(backupFlv);
+                }
+            }
+            if (origin.is_object())
+            {
+                for (const auto& [key, val] : origin.items())
+                {
+                    if (key == "main" || key == "backup" || !val.is_object() || !val.contains("flv"))
+                    {
+                        continue;
+                    }
+                    const std::string flv = val["flv"].get<std::string>();
+                    if (!flv.empty() && std::find(candidates.begin(), candidates.end(), flv) == candidates.end())
+                    {
+                        candidates.push_back(flv);
+                    }
+                }
+            }
+        };
 
         if (stream_url.contains("pull_datas"))
         {
@@ -211,22 +405,26 @@ std::string LiveDouyin::GetStreamLinkFromResponse(const nlohmann::json& data)
             if (!pullDatas.empty())
             {
                 auto doubleScreenStreams = pullDatas.begin().value();
-                std::string stream_data_str = doubleScreenStreams["stream_data"].get<std::string>();
-                auto streamData = nlohmann::json::parse(stream_data_str);
-
-                return streamData["data"]["origin"]["main"]["flv"].get<std::string>();
+                if (doubleScreenStreams.contains("stream_data"))
+                {
+                    collectOriginFlv(doubleScreenStreams["stream_data"].get<std::string>());
+                }
             }
         }
-        if (stream_url.contains("live_core_sdk_data"))
+        if (candidates.empty() && stream_url.contains("live_core_sdk_data"))
         {
-            std::string stream_data_str =
-                stream_url["live_core_sdk_data"]["pull_data"]["stream_data"].get<std::string>();
-            auto streamData = nlohmann::json::parse(stream_data_str);
-
-            return streamData["data"]["origin"]["main"]["flv"].get<std::string>();
+            collectOriginFlv(stream_url["live_core_sdk_data"]["pull_data"]["stream_data"].get<std::string>());
         }
 
-        return "";
+        if (candidates.empty())
+        {
+            return "";
+        }
+        if (candidates.size() == 1)
+        {
+            return candidates[0];
+        }
+        return SelectFastestStreamUrl(candidates, cpr::Header{ { "referer", "https://live.douyin.com/" } });
     }
     catch (...)
     {

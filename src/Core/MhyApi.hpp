@@ -7,15 +7,99 @@
 #include <sstream>
 #include <optional>
 #include <iostream>
+#include <mutex>
+#include <thread>
 
 #include <nlohmann/json.hpp>
 #include <cpr/cpr.h>
+#include <curl/curl.h>
 
 #include "ApiDefs.hpp"
 #include "CreateUUID.hpp"
 #include "CryptoKit.h"
 #include "UtilString.hpp"
 #include "TimeStamp.hpp"
+
+namespace detail
+{
+class KeepAliveSession
+{
+public:
+    KeepAliveSession()
+    {
+        if (auto holder = session.GetCurlHolder(); holder && holder->handle)
+        {
+            curl_easy_setopt(holder->handle, CURLOPT_TCP_NODELAY, 1L);
+            curl_easy_setopt(holder->handle, CURLOPT_TCP_KEEPALIVE, 1L);
+            curl_easy_setopt(holder->handle, CURLOPT_TCP_KEEPIDLE, 30L);
+            curl_easy_setopt(holder->handle, CURLOPT_TCP_KEEPINTVL, 15L);
+            curl_easy_setopt(holder->handle, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS);
+            curl_easy_setopt(holder->handle, CURLOPT_DNS_CACHE_TIMEOUT, 300L);
+            curl_easy_setopt(holder->handle, CURLOPT_NOSIGNAL, 1L);
+        }
+    }
+
+    cpr::Response Post(std::string_view url, const cpr::Header& headers, const std::string& body, long timeoutMs = 4000)
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        if (auto holder = session.GetCurlHolder(); holder && holder->handle)
+        {
+            curl_easy_setopt(holder->handle, CURLOPT_NOBODY, 0L);
+            curl_easy_setopt(holder->handle, CURLOPT_HTTPGET, 0L);
+        }
+        session.SetUrl(cpr::Url{ std::string{ url } });
+        session.SetHeader(headers);
+        session.SetBody(cpr::Body{ body });
+        session.SetTimeout(cpr::Timeout{ timeoutMs });
+        return session.Post();
+    }
+
+    void Warmup(std::string_view url, long timeoutMs = 2000)
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        session.SetUrl(cpr::Url{ std::string{ url } });
+        session.SetHeader(cpr::Header{ { "Connection", "keep-alive" } });
+        session.SetBody(cpr::Body{});
+        session.SetTimeout(cpr::Timeout{ timeoutMs });
+        static_cast<void>(session.Head());
+    }
+
+private:
+    cpr::Session session;
+    std::mutex mtx;
+};
+}
+
+inline detail::KeepAliveSession& GetSdkSession()
+{
+    static detail::KeepAliveSession instance;
+    return instance;
+}
+
+inline detail::KeepAliveSession& GetPassportSession()
+{
+    static detail::KeepAliveSession instance;
+    return instance;
+}
+
+inline void WarmupMhyConnections(ServerType serverType)
+{
+    if (serverType == ServerType::Official)
+    {
+        std::thread sdkThread([]() {
+            GetSdkSession().Warmup("https://api-sdk.mihoyo.com");
+        });
+        std::thread passportThread([]() {
+            GetPassportSession().Warmup("https://passport-api.mihoyo.com");
+        });
+        sdkThread.join();
+        passportThread.join();
+    }
+    else if (serverType == ServerType::BH3_BiliBili)
+    {
+        GetSdkSession().Warmup("https://api-sdk.mihoyo.com");
+    }
+}
 
 inline const std::string& get_device_id()
 {
@@ -246,16 +330,15 @@ inline std::string PandaScanQRCode(const std::string_view url, const std::string
         { "device", get_device_id() },
         { "ts", GetUnixTimeStampSeconds() } }
                                 .dump() };
-    cpr::Header reqHeaders{};
-    reqHeaders["x-rpc-app_id"] = "bll8iq97cem8";
-    reqHeaders["x-rpc-device_id"] = get_device_id();
+    cpr::Header reqHeaders{
+        { "Content-Type", "application/json" },
+        { "x-rpc-app_id", "bll8iq97cem8" },
+        { "x-rpc-device_id", get_device_id() }
+    };
 
-    const auto response = cpr::Post(
-        cpr::Url{ url },
-        cpr::Body{ body },
-        cpr::Header{ reqHeaders });
-    const auto j = nlohmann::json::parse(response.text);
-    if (j.value("retcode", -1) != 0)
+    const auto response = GetSdkSession().Post(url, reqHeaders, body);
+    const auto j = nlohmann::json::parse(response.text, nullptr, false);
+    if (j.is_discarded() || j.value("retcode", -1) != 0)
         return {};
     const auto& d = j["data"];
     std::string passportUrl;
@@ -309,12 +392,12 @@ inline bool QRCodeLogin(const std::string_view stoken,
             .dump()
     };
 
-    cpr::Header reqHeaders{};
-    reqHeaders["x-rpc-app_id"] = "bll8iq97cem8";
-    reqHeaders["x-rpc-device_id"] = get_device_id();
-    reqHeaders["Cookie"] =
-        "stoken=" + std::string(stoken) +
-        ";mid=" + std::string(mid);
+    cpr::Header reqHeaders{
+        { "Content-Type", "application/json" },
+        { "x-rpc-app_id", "bll8iq97cem8" },
+        { "x-rpc-device_id", get_device_id() },
+        { "Cookie", "stoken=" + std::string(stoken) + ";mid=" + std::string(mid) }
+    };
 
     constexpr auto url =
         []() {
@@ -328,11 +411,10 @@ inline bool QRCodeLogin(const std::string_view stoken,
             }
         }();
 
-    const auto response = cpr::Post(
-        cpr::Url{ url },
-        cpr::Body{ body },
-        cpr::Header{ reqHeaders });
-    const auto j = nlohmann::json::parse(response.text);
+    const auto response = GetPassportSession().Post(url, reqHeaders, body);
+    const auto j = nlohmann::json::parse(response.text, nullptr, false);
+    if (j.is_discarded())
+        return false;
     return j.value("retcode", -1) == 0;
 }
 
@@ -358,12 +440,19 @@ inline std::string makeSign(const nlohmann::json& data)
 
 inline std::string& getOAString()
 {
-    static std::string value = []() {
-        const auto response = cpr::Get(cpr::Url{ "https://api.v6qbb.cloud/get_bh3_bilibili_oa" });
-        if (response.text.empty())
-            throw std::runtime_error("");
-        return response.text;
-    }();
+    static std::mutex mtx;
+    static std::string value;
+    std::lock_guard<std::mutex> lock(mtx);
+    if (value.empty())
+    {
+        const auto response = cpr::Get(
+            cpr::Url{ "https://api.v6qbb.cloud/get_bh3_bilibili_oa" },
+            cpr::Timeout{ 3000 });
+        if (!response.error && response.status_code == 200 && !response.text.empty())
+        {
+            value = response.text;
+        }
+    }
     return value;
 }
 
@@ -378,12 +467,16 @@ inline std::tuple<int, std::string, std::string, std::string> GetBH3ExternalLogi
         { "data", bodyData }
     };
     body["sign"] = makeSign(body);
-    const auto response = cpr::Post(
-        cpr::Url{ api::mhy::bh3::v2_login },
+    const auto response = GetSdkSession().Post(
+        api::mhy::bh3::v2_login,
         cpr::Header{ { "Content-Type", "application/json" } },
-        cpr::Body{ body.dump() });
+        body.dump());
 
-    const auto j = nlohmann::json::parse(response.text);
+    const auto j = nlohmann::json::parse(response.text, nullptr, false);
+    if (j.is_discarded())
+    {
+        return { -1, {}, {}, {} };
+    }
     const int retcode = j.value("retcode", -1);
 
 #ifdef _DEBUG
@@ -410,21 +503,24 @@ inline ScanRet scanCheck(const std::string& ticket)
         { "ts", GetUnixTimeStampSeconds() }
     }.dump();
 
-    const auto response = cpr::Post(
-        cpr::Url{ api::mhy::bh3::qrcode_scan },
-        cpr::Body{ body },
-        cpr::Header{ { "Content-Type", "application/json" } });
+    const auto response = GetSdkSession().Post(
+        api::mhy::bh3::qrcode_scan,
+        cpr::Header{ { "Content-Type", "application/json" } },
+        body);
 
-    const auto j = nlohmann::json::parse(response.text);
+    const auto j = nlohmann::json::parse(response.text, nullptr, false);
+    if (j.is_discarded())
+        return ScanRet::FAILURE_1;
     return j.value("retcode", -1) == 0 ? ScanRet::SUCCESS : ScanRet::FAILURE_1;
 }
 
-inline ScanRet scanConfirm(const std::string& ticket, const std::string& uid, const std::string& access_key, const std::string& name)
+inline ScanRet scanConfirmWithCombo(
+    const std::string& ticket,
+    const std::string& open_id,
+    const std::string& combo_token,
+    const std::string& combo_id,
+    const std::string& name)
 {
-    auto [code, open_id, combo_token, combo_id] = GetBH3ExternalLoginInfo(uid, access_key);
-    if (code != 0)
-        return ScanRet::FAILURE_2;
-
     const auto raw =
         nlohmann::json{
             { "heartbeat", false },
@@ -463,11 +559,21 @@ inline ScanRet scanConfirm(const std::string& ticket, const std::string& uid, co
     std::cout << postBody.dump() << std::endl;
 #endif
 
-    const auto response = cpr::Post(
-        cpr::Url{ api::mhy::bh3::qrcode_confirm },
+    const auto response = GetSdkSession().Post(
+        api::mhy::bh3::qrcode_confirm,
         cpr::Header{ { "Content-Type", "application/json" } },
-        cpr::Body{ postBody.dump() });
+        postBody.dump());
 
-    const auto j = nlohmann::json::parse(response.text);
+    const auto j = nlohmann::json::parse(response.text, nullptr, false);
+    if (j.is_discarded())
+        return ScanRet::FAILURE_2;
     return j.value("retcode", -1) == 0 ? ScanRet::SUCCESS : ScanRet::FAILURE_2;
+}
+
+inline ScanRet scanConfirm(const std::string& ticket, const std::string& uid, const std::string& access_key, const std::string& name)
+{
+    auto [code, open_id, combo_token, combo_id] = GetBH3ExternalLoginInfo(uid, access_key);
+    if (code != 0)
+        return ScanRet::FAILURE_2;
+    return scanConfirmWithCombo(ticket, open_id, combo_token, combo_id, name);
 }

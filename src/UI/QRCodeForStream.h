@@ -1,6 +1,8 @@
 ﻿#pragma once
 
 #include <atomic>
+#include <cstdint>
+#include <mutex>
 #include <string_view>
 
 extern "C"
@@ -17,6 +19,7 @@ extern "C"
 #include <QtConcurrent/QtConcurrent>
 #include <QFuture>
 #include <QThreadPool>
+#include <opencv2/core.hpp>
 
 #include "ApiDefs.hpp"
 #include "ConfigDate.h"
@@ -47,8 +50,9 @@ Q_SIGNALS:
 
 private:
     std::mutex mtx;
-    void LoginOfficial();
-    void LoginBH3BiliBili();
+    bool extractGrayFrame(cv::Mat& outGray);
+    void scanLoop();
+    void handleDecodedQR(const std::string& qrcodeText);
     void setStreamHW();
     std::string streamUrl{};
     std::string m_name;

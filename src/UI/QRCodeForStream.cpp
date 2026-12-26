@@ -1,13 +1,16 @@
 ﻿#include "QRCodeForStream.h"
 
+#include <algorithm>
+#include <chrono>
+#include <cstring>
 #include <string>
 #include <string_view>
-
-#include <ReadBarcode.h>
-#include <BarcodeFormat.h>
-#include <opencv2/opencv.hpp>
+#include <thread>
 
 #include "MhyApi.hpp"
+
+#include <Windows.h>
+#include <opencv2/opencv.hpp>
 
 QRCodeForStream::QRCodeForStream(QObject* parent) :
     QThread(parent),
@@ -19,7 +22,6 @@ QRCodeForStream::QRCodeForStream(QObject* parent) :
     pAVCodecContext(nullptr),
     m_stop(false),
     servertype(ServerType::Official)
-
 {
     av_log_set_level(AV_LOG_FATAL);
     m_config = &(ConfigDate::getInstance());
@@ -54,98 +56,161 @@ void QRCodeForStream::setServerType(const ServerType servertype)
     this->servertype = servertype;
 }
 
-void QRCodeForStream::LoginOfficial()
+bool QRCodeForStream::extractGrayFrame(cv::Mat& outGray)
 {
-    while (m_stop.load())
+    if (!pAVFrame || pAVFrame->width <= 0 || pAVFrame->height <= 0 || pAVFrame->data[0] == nullptr)
     {
-        if (av_read_frame(pAVFormatContext, pAVPacket) < 0)
+        return false;
+    }
+
+    const int w = pAVFrame->width;
+    const int h = pAVFrame->height;
+    switch (pAVFrame->format)
+    {
+    case AV_PIX_FMT_YUV420P:
+    case AV_PIX_FMT_YUVJ420P:
+    case AV_PIX_FMT_NV12:
+    case AV_PIX_FMT_NV21:
+    case AV_PIX_FMT_YUV422P:
+    case AV_PIX_FMT_YUV444P:
+    case AV_PIX_FMT_GRAY8:
+    {
+        outGray.create(h, w, CV_8UC1);
+        const int srcStride = pAVFrame->linesize[0];
+        if (srcStride == w)
         {
-            ret = ScanRet::LIVESTOP;
-            break;
+            std::memcpy(outGray.data, pAVFrame->data[0], static_cast<size_t>(w) * static_cast<size_t>(h));
         }
-        if (pAVPacket->stream_index != videoStreamIndex)
+        else
         {
-            continue;
+            for (int y = 0; y < h; ++y)
+            {
+                std::memcpy(outGray.ptr<uint8_t>(y),
+                            pAVFrame->data[0] + static_cast<size_t>(y) * static_cast<size_t>(srcStride),
+                            static_cast<size_t>(w));
+            }
         }
-        avcodec_send_packet(pAVCodecContext, pAVPacket);
-        if (pAVFrame == nullptr)
+        return true;
+    }
+    default:
+    {
+        if (pSwsContext == nullptr)
         {
-            std::cerr << "Error allocating frame" << std::endl;
-            ret = ScanRet::LIVESTOP;
-            break;
+            pSwsContext = sws_getContext(
+                w, h, static_cast<AVPixelFormat>(pAVFrame->format),
+                w, h, AV_PIX_FMT_GRAY8, SWS_POINT, nullptr, nullptr, nullptr);
+            if (pSwsContext == nullptr)
+            {
+                return false;
+            }
         }
-        while (avcodec_receive_frame(pAVCodecContext, pAVFrame) == 0)
-        {
-            cv::Mat img(videoStreamHeight, videoStreamWidth, CV_8UC3);
-            uint8_t* dstData[1] = { img.data };
-            const int dstLinesize[1] = { static_cast<int>(img.step) };
-            sws_scale(pSwsContext, pAVFrame->data, pAVFrame->linesize, 0, pAVFrame->height,
-                      dstData, dstLinesize);
-#ifndef SHOW
-            cv::imshow("Video_Stream", img);
-            cv::waitKey(1);
-#endif
-            threadPool.tryStart([&, img = std::move(img)]() {
-                auto result = ZXing::ReadBarcode({ img.data, img.cols, img.rows, ZXing::ImageFormat::BGR, static_cast<int>(img.step) },
-                                                 ZXing::ReaderOptions()
-                                                     .setFormats(ZXing::BarcodeFormat::QRCode)
-                                                     .setBinarizer(ZXing::Binarizer::FixedThreshold));
-                const std::string& qrcodeText = result.text();
-                if (qrcodeText.size() < 85)
-                {
-                    return;
-                }
-                std::string_view view(qrcodeText.c_str() + 79, 3);
-                if (!setGameType.contains(view))
-                {
-                    return;
-                }
-                const std::string_view ticket(qrcodeText.c_str() + qrcodeText.size() - 24, 24);
-                setGameType[view]();
-                if (lastTicket == ticket)
-                {
-                    return;
-                }
-                if (mtx.try_lock())
-                {
-                    if (!m_stop.load())
-                    {
-                        mtx.unlock();
-                        return;
-                    }
-                    std::string pUrl = PandaScanQRCode(scanUrl.data(), ticket, gameType);
-                    if (!pUrl.empty())
-                    {
-                        passportUrl = pUrl;
-                        lastTicket = ticket;
-                        nlohmann::json config = nlohmann::json::parse(m_config->getConfig());
-                        if (config["auto_login"])
-                        {
-                            continueLastLogin();
-                        }
-                        else
-                        {
-                            Q_EMIT loginConfirm(gameType, false);
-                        }
-                    }
-                    else
-                    {
-                        Q_EMIT loginResults(ScanRet::FAILURE_1);
-                    }
-                    stop();
-                    mtx.unlock();
-                }
-            });
-        }
-        av_frame_unref(pAVFrame);
-        av_packet_unref(pAVPacket);
+        outGray.create(h, w, CV_8UC1);
+        uint8_t* dstData[1] = { outGray.data };
+        const int dstLinesize[1] = { static_cast<int>(outGray.step) };
+        sws_scale(pSwsContext, pAVFrame->data, pAVFrame->linesize, 0, h, dstData, dstLinesize);
+        return true;
+    }
     }
 }
 
-void QRCodeForStream::LoginBH3BiliBili()
+void QRCodeForStream::handleDecodedQR(const std::string& qrcodeText)
 {
+    if (qrcodeText.size() < 85)
+    {
+        return;
+    }
+
+    const std::string_view view(qrcodeText.c_str() + 79, 3);
+    const std::string ticket(qrcodeText.c_str() + qrcodeText.size() - 24, 24);
+
+    if (servertype == ServerType::Official)
+    {
+        if (!setGameType.contains(view))
+        {
+            return;
+        }
+        std::unique_lock<std::mutex> lock(mtx, std::try_to_lock);
+        if (!lock.owns_lock() || !m_stop.load())
+        {
+            return;
+        }
+        if (lastTicket == ticket)
+        {
+            return;
+        }
+        setGameType[view]();
+        std::string pUrl = PandaScanQRCode(scanUrl.data(), ticket, gameType);
+        if (!pUrl.empty())
+        {
+            passportUrl = pUrl;
+            lastTicket = ticket;
+            if (autoLogin.load(std::memory_order_relaxed))
+            {
+                continueLastLogin();
+            }
+            else
+            {
+                Q_EMIT loginConfirm(gameType, false);
+            }
+        }
+        else
+        {
+            Q_EMIT loginResults(ScanRet::FAILURE_1);
+        }
+        stop();
+    }
+    else if (servertype == ServerType::BH3_BiliBili)
+    {
+        if (view != "8F3")
+        {
+            return;
+        }
+        std::unique_lock<std::mutex> lock(mtx, std::try_to_lock);
+        if (!lock.owns_lock() || !m_stop.load())
+        {
+            return;
+        }
+        if (lastTicket == ticket)
+        {
+            return;
+        }
+        if (ret = scanCheck(ticket); ret == ScanRet::SUCCESS)
+        {
+            lastTicket = ticket;
+            if (autoLogin.load(std::memory_order_relaxed))
+            {
+                continueLastLogin();
+            }
+            else
+            {
+                Q_EMIT loginConfirm(GameType::Honkai3_BiliBili, false);
+            }
+        }
+        else
+        {
+            Q_EMIT loginResults(ret);
+        }
+        stop();
+    }
+}
+
+void QRCodeForStream::scanLoop()
+{
+    uint64_t frameIndex = 0;
+    auto lastWarmup = std::chrono::steady_clock::now();
+
     while (m_stop.load())
     {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - lastWarmup >= std::chrono::seconds(25))
+        {
+            lastWarmup = now;
+            const ServerType warmTarget = servertype;
+            QThreadPool::globalInstance()->start([warmTarget]() {
+                WarmupMhyConnections(warmTarget);
+            });
+        }
+
         if (av_read_frame(pAVFormatContext, pAVPacket) < 0)
         {
             ret = ScanRet::LIVESTOP;
@@ -153,9 +218,11 @@ void QRCodeForStream::LoginBH3BiliBili()
         }
         if (pAVPacket->stream_index != videoStreamIndex)
         {
+            av_packet_unref(pAVPacket);
             continue;
         }
         avcodec_send_packet(pAVCodecContext, pAVPacket);
+        av_packet_unref(pAVPacket);
         if (pAVFrame == nullptr)
         {
             std::cerr << "Error allocating frame" << std::endl;
@@ -165,65 +232,24 @@ void QRCodeForStream::LoginBH3BiliBili()
 
         while (avcodec_receive_frame(pAVCodecContext, pAVFrame) == 0)
         {
-            cv::Mat img(videoStreamHeight, videoStreamWidth, CV_8UC3);
-            uint8_t* dstData[1] = { img.data };
-            const int dstLinesize[1] = { static_cast<int>(img.step) };
-            sws_scale(pSwsContext, pAVFrame->data, pAVFrame->linesize, 0, pAVFrame->height,
-                      dstData, dstLinesize);
+            cv::Mat gray;
+            if (extractGrayFrame(gray))
+            {
 #ifndef SHOW
-            cv::imshow("Video_Stream", img);
-            cv::waitKey(1);
+                cv::imshow("Video_Stream", gray);
+                cv::waitKey(1);
 #endif
-            threadPool.tryStart([&, img = std::move(img)]() {
-                auto result = ZXing::ReadBarcode({ img.data, img.cols, img.rows, ZXing::ImageFormat::BGR, static_cast<int>(img.step) },
-                                                 ZXing::ReaderOptions()
-                                                     .setFormats(ZXing::BarcodeFormat::QRCode)
-                                                     .setBinarizer(ZXing::Binarizer::FixedThreshold));
-                const std::string& qrcodeText = result.text();
-                if (qrcodeText.size() < 85)
-                {
-                    return;
-                }
-                if (std::string_view view(qrcodeText.c_str() + 79, 3); view != "8F3")
-                {
-                    return;
-                }
-                const std::string& ticket = qrcodeText.substr(qrcodeText.length() - 24);
-                if (lastTicket == ticket)
-                {
-                    return;
-                }
-                if (mtx.try_lock())
-                {
-                    if (!m_stop.load())
+                const uint64_t curFrame = frameIndex++;
+                threadPool.tryStart([this, gray = std::move(gray), curFrame]() {
+                    const std::string qrcodeText = FastDecodeGrayQR(gray, curFrame);
+                    if (!qrcodeText.empty())
                     {
-                        mtx.unlock();
-                        return;
+                        handleDecodedQR(qrcodeText);
                     }
-                    if (ret = scanCheck(ticket); ret == ScanRet::SUCCESS)
-                    {
-                        lastTicket = ticket;
-                        nlohmann::json config = nlohmann::json::parse(m_config->getConfig());
-                        if (config["auto_login"])
-                        {
-                            continueLastLogin();
-                        }
-                        else
-                        {
-                            Q_EMIT loginConfirm(GameType::Honkai3_BiliBili, false);
-                        }
-                    }
-                    else
-                    {
-                        Q_EMIT loginResults(ret);
-                    }
-                    stop();
-                    mtx.unlock();
-                }
-            });
+                });
+            }
+            av_frame_unref(pAVFrame);
         }
-        av_frame_unref(pAVFrame);
-        av_packet_unref(pAVPacket);
     }
 }
 
@@ -245,34 +271,45 @@ void QRCodeForStream::setUrl(const std::string& url, const std::map<std::string,
     {
         av_dict_set(&pAvdictionary, it.first.c_str(), it.second.c_str(), 0);
     }
+    av_dict_set(&pAvdictionary, "fflags", "nobuffer", 0);
+    av_dict_set(&pAvdictionary, "flags", "low_delay", 0);
+    av_dict_set(&pAvdictionary, "analyzeduration", "0", 0);
+    av_dict_set(&pAvdictionary, "probesize", "32768", 0);
     av_dict_set(&pAvdictionary, "max_delay", "0", 0);
-    av_dict_set(&pAvdictionary, "probesize", "1024", 0);
-    av_dict_set(&pAvdictionary, "packetsize", "128", 0);
-    av_dict_set(&pAvdictionary, "rtbufsize", "0", 0);
-    av_dict_set(&pAvdictionary, "delay", "0", 0);
-    av_dict_set(&pAvdictionary, "buffer_size", "1000", 0);
+    av_dict_set(&pAvdictionary, "rw_timeout", "5000000", 0);
 }
 
 auto QRCodeForStream::init() -> bool
 {
     pAVFormatContext = avformat_alloc_context();
-    if (avformat_open_input(&pAVFormatContext, streamUrl.c_str(), NULL, &pAvdictionary) != 0)
+    if (pAVFormatContext == nullptr)
+    {
+        std::cerr << "Error allocating format context" << std::endl;
+        return false;
+    }
+    pAVFormatContext->flags |= AVFMT_FLAG_NOBUFFER | AVFMT_FLAG_FLUSH_PACKETS;
+
+    if (avformat_open_input(&pAVFormatContext, streamUrl.c_str(), nullptr, &pAvdictionary) != 0)
     {
         std::cerr << "Error opening input file" << std::endl;
         return false;
     }
-    if (avformat_find_stream_info(pAVFormatContext, NULL) < 0)
+    if (avformat_find_stream_info(pAVFormatContext, nullptr) < 0)
     {
         std::cerr << "Error finding stream information" << std::endl;
         return false;
     }
     AVStream* videoStream = nullptr;
-    for (int i = 0; i < pAVFormatContext->nb_streams; i++)
+    for (unsigned int i = 0; i < pAVFormatContext->nb_streams; i++)
     {
-        if (pAVFormatContext->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO)
+        if (pAVFormatContext->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && videoStream == nullptr)
         {
             videoStream = pAVFormatContext->streams[i];
-            break;
+            videoStreamIndex = videoStream->index;
+        }
+        else
+        {
+            pAVFormatContext->streams[i]->discard = AVDISCARD_ALL;
         }
     }
     if (videoStream == nullptr)
@@ -280,7 +317,6 @@ auto QRCodeForStream::init() -> bool
         std::cerr << "No video stream found" << std::endl;
         return false;
     }
-    videoStreamIndex = videoStream->index;
     const AVCodec* decoder{ avcodec_find_decoder(videoStream->codecpar->codec_id) };
     if (decoder == nullptr)
     {
@@ -289,15 +325,18 @@ auto QRCodeForStream::init() -> bool
     }
     pAVCodecContext = avcodec_alloc_context3(decoder);
     avcodec_parameters_to_context(pAVCodecContext, videoStream->codecpar);
-    if (avcodec_open2(pAVCodecContext, decoder, NULL) < 0)
+    pAVCodecContext->flags |= AV_CODEC_FLAG_LOW_DELAY;
+    pAVCodecContext->flags2 |= AV_CODEC_FLAG2_FAST;
+    pAVCodecContext->thread_type = FF_THREAD_SLICE;
+    const int hwThreads = static_cast<int>(std::thread::hardware_concurrency());
+    pAVCodecContext->thread_count = (std::max)(1, (std::min)(4, hwThreads > 0 ? hwThreads : 2));
+    if (avcodec_open2(pAVCodecContext, decoder, nullptr) < 0)
     {
         std::cerr << "Error opening codec" << std::endl;
         return false;
     }
     setStreamHW();
-    pSwsContext = sws_getContext(
-        pAVCodecContext->width, pAVCodecContext->height, pAVCodecContext->pix_fmt,
-        videoStreamWidth, videoStreamHeight, AV_PIX_FMT_BGR24, SWS_BILINEAR, NULL, NULL, NULL);
+    pSwsContext = nullptr;
     pAVPacket = av_packet_alloc();
     pAVFrame = av_frame_alloc();
     return true;
@@ -327,7 +366,18 @@ void QRCodeForStream::continueLastLogin()
     break;
     case BH3_BiliBili:
     {
-        ret = scanConfirm(lastTicket, uid, stoken, m_name);
+        if (bh3Combo.valid)
+        {
+            ret = scanConfirmWithCombo(lastTicket, bh3Combo.open_id, bh3Combo.combo_token, bh3Combo.combo_id, m_name);
+            if (ret == ScanRet::FAILURE_2)
+            {
+                ret = scanConfirm(lastTicket, uid, stoken, m_name);
+            }
+        }
+        else
+        {
+            ret = scanConfirm(lastTicket, uid, stoken, m_name);
+        }
         Q_EMIT loginResults(ret);
     }
     break;
@@ -338,30 +388,32 @@ void QRCodeForStream::continueLastLogin()
 
 void QRCodeForStream::run()
 {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     threadPool.setMaxThreadCount(threadNumber);
     m_stop.store(true);
     ret = ScanRet::UNKNOW;
-    //TODO 获取直播流地址放在这里
+
+    const ServerType warmTarget = servertype;
+    QThreadPool::globalInstance()->start([warmTarget]() {
+        WarmupMhyConnections(warmTarget);
+    });
+
     if (init())
     {
 #ifndef SHOW
         cv::namedWindow("Video_Stream", cv::WINDOW_AUTOSIZE);
         cv::resizeWindow("Video_Stream", videoStreamWidth / 2, videoStreamHeight / 2);
 #endif
-        switch (servertype)
-        {
-            using enum ServerType;
-        case Official:
-            LoginOfficial();
-            break;
-        case BH3_BiliBili:
-            LoginBH3BiliBili();
-            break;
-        default:
-            break;
-        }
+        scanLoop();
     }
-    if (ret == ScanRet::LIVESTOP)
+    else
+    {
+        ret = ScanRet::STREAMERROR;
+    }
+
+    threadPool.waitForDone();
+
+    if (ret == ScanRet::LIVESTOP || ret == ScanRet::STREAMERROR)
     {
         emit loginResults(ret);
     }
