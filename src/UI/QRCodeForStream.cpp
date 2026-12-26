@@ -7,10 +7,11 @@
 #include <string_view>
 #include <thread>
 
+#include <opencv2/opencv.hpp>
+
 #include "MhyApi.hpp"
 
 #include <Windows.h>
-#include <opencv2/opencv.hpp>
 
 QRCodeForStream::QRCodeForStream(QObject* parent) :
     QThread(parent),

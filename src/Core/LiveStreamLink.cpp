@@ -28,7 +28,7 @@ std::string SelectFastestStreamUrl(const std::vector<std::string>& candidates, c
         return candidates[0];
     }
 
-    const size_t probeCount = (std::min)<size_t>(candidates.size(), 4);
+    const size_t probeCount = (std::min)(candidates.size(), static_cast<size_t>(4));
     struct ProbeResult
     {
         bool ok{ false };
